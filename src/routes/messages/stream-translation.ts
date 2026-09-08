@@ -27,6 +27,12 @@ export function translateChunkToAnthropicEvents(
 ): Array<AnthropicStreamEventData> {
   const events: Array<AnthropicStreamEventData> = []
 
+  // Keep the latest usage so a graceful end-of-stream (clean close with no
+  // finish_reason) can still emit a well-formed message_delta usage.
+  if (chunk.usage) {
+    state.lastUsage = getAnthropicUsageFromOpenAIChunk(chunk)
+  }
+
   if (chunk.choices.length === 0) {
     // Empty-choices chunks without usage are metadata-only events (e.g.
     // inference cost) that may arrive before the final usage chunk. Only
@@ -105,8 +111,6 @@ function handleFinish(
       }
     }
 
-    flushDeferredContent(state, events)
-
     state.pendingMessageDelta = {
       type: "message_delta",
       delta: {
@@ -169,16 +173,9 @@ function handleToolCalls(
 
     for (const toolCall of delta.tool_calls) {
       if (toolCall.id && toolCall.function?.name) {
-        // New tool call starting.
-        if (state.contentBlockOpen) {
-          // Close any previously open block.
-          events.push({
-            type: "content_block_stop",
-            index: state.contentBlockIndex,
-          })
-          state.contentBlockIndex++
-          state.contentBlockOpen = false
-        }
+        // New tool call starting. Close any previously open block so the tool
+        // use becomes its own content block.
+        closeOpenBlock(state, events)
 
         const anthropicBlockIndex = state.contentBlockIndex
         state.toolCalls[toolCall.index] = {
@@ -205,6 +202,24 @@ function handleToolCalls(
         // Tool call can still be empty
         // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
         if (toolCallInfo) {
+          // Narration that streamed between this tool call's argument deltas
+          // closed the tool block; reopen it at the current index so the delta
+          // targets a live block and indexes stay monotonic.
+          if (!state.contentBlockOpen || !isToolBlockOpen(state)) {
+            closeOpenBlock(state, events)
+            toolCallInfo.anthropicBlockIndex = state.contentBlockIndex
+            events.push({
+              type: "content_block_start",
+              index: toolCallInfo.anthropicBlockIndex,
+              content_block: {
+                type: "tool_use",
+                id: toolCallInfo.id,
+                name: toolCallInfo.name,
+                input: {},
+              },
+            })
+            state.contentBlockOpen = true
+          }
           events.push({
             type: "content_block_delta",
             index: toolCallInfo.anthropicBlockIndex,
@@ -244,7 +259,12 @@ function handleContent(
     closeThinkingBlockIfOpen(state, events)
 
     if (isToolBlockOpen(state) || hasToolCallDelta(delta)) {
-      state.deferredContent = `${state.deferredContent ?? ""}${delta.content}`
+      // Narration arriving while a tool block is open (or in the same delta as
+      // a tool call) must become its own text block so it stays in output order
+      // instead of being buffered until the stream ends. Close the open block
+      // first; handleToolCalls reopens the tool call at the current index.
+      closeOpenBlock(state, events)
+      emitSelfContainedTextBlock(state, events, delta.content)
       return
     }
 
@@ -300,33 +320,41 @@ function hasToolCallDelta(delta: Delta): boolean {
   return Boolean(delta.tool_calls && delta.tool_calls.length > 0)
 }
 
-function flushDeferredContent(
+function closeOpenBlock(
   state: AnthropicStreamState,
   events: Array<AnthropicStreamEventData>,
 ): void {
-  if (!state.deferredContent) {
+  if (!state.contentBlockOpen) {
     return
   }
+  events.push({
+    type: "content_block_stop",
+    index: state.contentBlockIndex,
+  })
+  state.contentBlockOpen = false
+  state.contentBlockIndex++
+}
 
-  if (!state.contentBlockOpen) {
-    events.push({
+function emitSelfContainedTextBlock(
+  state: AnthropicStreamState,
+  events: Array<AnthropicStreamEventData>,
+  text: string,
+): void {
+  events.push(
+    {
       type: "content_block_start",
       index: state.contentBlockIndex,
       content_block: {
         type: "text",
         text: "",
       },
-    })
-    state.contentBlockOpen = true
-  }
-
-  events.push(
+    },
     {
       type: "content_block_delta",
       index: state.contentBlockIndex,
       delta: {
         type: "text_delta",
-        text: state.deferredContent,
+        text,
       },
     },
     {
@@ -334,8 +362,6 @@ function flushDeferredContent(
       index: state.contentBlockIndex,
     },
   )
-  state.deferredContent = undefined
-  state.contentBlockOpen = false
   state.contentBlockIndex++
 }
 
@@ -424,14 +450,16 @@ function handleThinkingText(
   const reasoningText =
     delta.reasoning_text ?? delta.reasoning_content ?? delta.reasoning
   if (reasoningText && reasoningText.length > 0) {
-    // compatible with copilot API returning content->reasoning_text->reasoning_opaque in different deltas
-    // this is an extremely abnormal situation, probably a server-side bug
-    // only occurs in the claude model, with a very low probability of occurrence
+    // Some reasoning models emit reasoning_text/reasoning_content in deltas that
+    // arrive after assistant text has already started streaming. Anthropic
+    // requires thinking blocks to precede text/tool_use, so we cannot legally
+    // open one here, and these deltas usually carry no signature. Rather than
+    // folding the reasoning into the surrounding answer text (which would merge
+    // it into the final reply), emit it as its own self-contained text block so
+    // it stays distinct and ordered.
     if (state.contentBlockOpen) {
-      delta.content = reasoningText
-      delta.reasoning_text = undefined
-      delta.reasoning_content = undefined
-      delta.reasoning = undefined
+      closeOpenBlock(state, events)
+      emitSelfContainedTextBlock(state, events, reasoningText)
       return
     }
 
@@ -463,23 +491,57 @@ function closeThinkingBlockIfOpen(
   events: Array<AnthropicStreamEventData>,
 ): void {
   if (state.thinkingBlockOpen) {
-    events.push(
-      {
-        type: "content_block_delta",
-        index: state.contentBlockIndex,
-        delta: {
-          type: "signature_delta",
-          signature: "",
-        },
-      },
-      {
-        type: "content_block_stop",
-        index: state.contentBlockIndex,
-      },
-    )
+    // Close the thinking block WITHOUT emitting a signature_delta. The empty
+    // signature that used to be appended here is rejected by Anthropic clients
+    // that validate signatures, so an unsigned (unverified) thinking block is
+    // preferable to an invalid one. A real signature, when present, is delivered
+    // separately via the claude-model reasoning_opaque path.
+    events.push({
+      type: "content_block_stop",
+      index: state.contentBlockIndex,
+    })
     state.contentBlockIndex++
     state.thinkingBlockOpen = false
   }
+}
+
+export function finalizeAnthropicStreamGracefully(
+  state: AnthropicStreamState,
+): Array<AnthropicStreamEventData> {
+  const events: Array<AnthropicStreamEventData> = []
+
+  // Close any block left open at EOF so the message is not left dangling.
+  if (state.contentBlockOpen) {
+    events.push({
+      type: "content_block_stop",
+      index: state.contentBlockIndex,
+    })
+    state.contentBlockOpen = false
+    state.contentBlockIndex++
+  }
+  if (state.thinkingBlockOpen) {
+    events.push({
+      type: "content_block_stop",
+      index: state.contentBlockIndex,
+    })
+    state.thinkingBlockOpen = false
+    state.contentBlockIndex++
+  }
+
+  events.push(
+    {
+      type: "message_delta",
+      delta: {
+        stop_reason: "end_turn",
+        stop_sequence: null,
+      },
+      usage: state.lastUsage ?? { input_tokens: 0, output_tokens: 0 },
+    },
+    { type: "message_stop" },
+  )
+  state.messageCompleted = true
+
+  return events
 }
 
 export function translateErrorToAnthropicErrorEvent(): AnthropicStreamEventData {

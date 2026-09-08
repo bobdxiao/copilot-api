@@ -319,7 +319,7 @@ export interface AnthropicStreamState {
   contentBlockOpen: boolean
   thinkingBlockOpen: boolean
   pendingMessageDelta?: AnthropicMessageDeltaEvent
-  deferredContent?: string
+  lastUsage?: NonNullable<AnthropicMessageDeltaEvent["usage"]>
   toolCalls: {
     [openAIToolIndex: number]: {
       id: string

@@ -281,7 +281,7 @@ test("messages Chat Completions flow omits reasoning effort without model suppor
   expect(capturedPayload).not.toHaveProperty("reasoning_effort")
 })
 
-test("messages Chat Completions flow emits an error event when the stream breaks during thinking output", async () => {
+test("messages Chat Completions flow closes gracefully when the stream ends cleanly during thinking output", async () => {
   createChatCompletions.mockImplementationOnce(
     (payload: ChatCompletionsPayload) => {
       capturedPayload = payload
@@ -327,18 +327,20 @@ test("messages Chat Completions flow emits an error event when the stream breaks
   const events = parseSseEvents(await response.text())
   const eventTypes = events.map((event) => event.event)
 
+  // A clean upstream close (no throw) after content was already delivered is
+  // treated as a normal end of turn, so the stream is closed with message_stop
+  // rather than an error that would force the client to retry.
   expect(eventTypes).toContain("message_start")
   expect(eventTypes).toContain("content_block_delta")
-  expect(eventTypes).not.toContain("message_stop")
-  expect(events.at(-1)?.event).toBe("error")
-  expect(JSON.parse(events.at(-1)?.data ?? "{}")).toEqual({
-    type: "error",
-    error: {
-      message:
-        "An unexpected error occurred during streaming, retry your request.",
-      type: "api_error",
-    },
-  })
+  expect(eventTypes).toContain("content_block_stop")
+  expect(eventTypes).toContain("message_delta")
+  expect(eventTypes).not.toContain("error")
+  expect(events.at(-1)?.event).toBe("message_stop")
+  const messageDelta = events.find((event) => event.event === "message_delta")
+  const parsedDelta = JSON.parse(messageDelta?.data ?? "{}") as {
+    delta?: { stop_reason?: string }
+  }
+  expect(parsedDelta.delta?.stop_reason).toBe("end_turn")
 })
 
 test("messages Chat Completions flow emits an error event when the upstream stream throws", async () => {

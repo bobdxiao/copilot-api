@@ -62,6 +62,7 @@ import {
 } from "./non-stream-translation"
 import { prepareMessagesApiPayload } from "./preprocess"
 import {
+  finalizeAnthropicStreamGracefully,
   flushPendingAnthropicStreamEvents,
   translateChunkToAnthropicEvents,
   translateErrorToAnthropicErrorEvent,
@@ -155,6 +156,7 @@ export const handleWithChatCompletions = async (
   logger.debug("Streaming response from Copilot")
   return streamSSE(c, async (stream) => {
     let usage: UsageTokens = {}
+    let streamError = false
     const streamState: AnthropicStreamState = {
       messageStartSent: false,
       messageCompleted: false,
@@ -196,6 +198,7 @@ export const handleWithChatCompletions = async (
         }
       }
     } catch (error) {
+      streamError = true
       logger.warn("Chat completions stream interrupted:", error)
     }
 
@@ -209,14 +212,28 @@ export const handleWithChatCompletions = async (
     }
 
     if (!streamState.messageCompleted) {
-      logger.warn(
-        "Chat completions stream ended without completion; sending error event",
-      )
-      const errorEvent = translateErrorToAnthropicErrorEvent()
-      await writeSSEIfConnected(stream, {
-        event: errorEvent.type,
-        data: JSON.stringify(errorEvent),
-      })
+      if (!streamError && streamState.messageStartSent) {
+        // Clean upstream close (no throw, no explicit finish_reason) after
+        // content was already delivered. Treat it as a normal end of turn
+        // instead of a failure that requires a retry.
+        for (const event of finalizeAnthropicStreamGracefully(streamState)) {
+          const eventData = JSON.stringify(event)
+          debugLazy(logger, () => ["Translated Anthropic event:", eventData])
+          await writeSSEIfConnected(stream, {
+            event: event.type,
+            data: eventData,
+          })
+        }
+      } else {
+        logger.warn(
+          "Chat completions stream ended without completion; sending error event",
+        )
+        const errorEvent = translateErrorToAnthropicErrorEvent()
+        await writeSSEIfConnected(stream, {
+          event: errorEvent.type,
+          data: JSON.stringify(errorEvent),
+        })
+      }
     }
 
     recordUsage(usage)
