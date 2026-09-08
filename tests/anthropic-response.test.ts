@@ -9,6 +9,7 @@ import type {
 import { type AnthropicStreamState } from "~/lib/types/anthropic"
 import { translateToAnthropic } from "~/routes/messages/non-stream-translation"
 import {
+  finalizeAnthropicStreamGracefully,
   flushPendingAnthropicStreamEvents,
   translateChunkToAnthropicEvents,
 } from "~/routes/messages/stream-translation"
@@ -410,7 +411,11 @@ describe("OpenAI to Anthropic Streaming Response Translation", () => {
 })
 
 describe("OpenAI stream interleaved tool/content translation", () => {
-  test("should defer content while a tool call is still streaming", () => {
+  test("should emit narration in real time while a tool call is streaming", () => {
+    // A model that narrates between tool calls produces content deltas while a
+    // tool_use block is still open. That narration must be emitted immediately
+    // (as its own text block, in order) rather than buffered until stream end,
+    // so the client sees it as it happens.
     const openAIStream: Array<ChatCompletionChunk> = [
       {
         id: "cmpl-tool-content",
@@ -458,7 +463,9 @@ describe("OpenAI stream interleaved tool/content translation", () => {
           {
             index: 0,
             delta: {
-              tool_calls: [{ index: 0, function: { arguments: '{"loc' } }],
+              tool_calls: [
+                { index: 0, function: { arguments: '{"location":"Paris"}' } },
+              ],
             },
             finish_reason: null,
             logprobs: null,
@@ -473,7 +480,9 @@ describe("OpenAI stream interleaved tool/content translation", () => {
         choices: [
           {
             index: 0,
-            delta: { content: "I will check that." },
+            delta: {
+              content: "Done with the first search; now checking Toronto.",
+            },
             finish_reason: null,
             logprobs: null,
           },
@@ -489,7 +498,30 @@ describe("OpenAI stream interleaved tool/content translation", () => {
             index: 0,
             delta: {
               tool_calls: [
-                { index: 0, function: { arguments: 'ation": "Paris"}' } },
+                {
+                  index: 1,
+                  id: "call_weather",
+                  type: "function",
+                  function: { name: "get_weather", arguments: "" },
+                },
+              ],
+            },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-tool-content",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "gpt-4o-2024-05-13",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                { index: 1, function: { arguments: '{"location":"Toronto"}' } },
               ],
             },
             finish_reason: null,
@@ -520,34 +552,222 @@ describe("OpenAI stream interleaved tool/content translation", () => {
       translateChunkToAnthropicEvents(chunk, streamState),
     )
 
-    const lateToolDeltaIndex = translatedStream.findIndex(
+    // The narration must be its own text block emitted before the second tool
+    // call resumes, i.e. it is no longer deferred to the end of the stream.
+    const firstToolDeltaIndex = translatedStream.findIndex(
       (event) =>
         event.type === "content_block_delta"
         && event.index === 0
         && event.delta.type === "input_json_delta"
-        && event.delta.partial_json === 'ation": "Paris"}',
+        && event.delta.partial_json === '{"location":"Paris"}',
     )
-    const toolStopIndex = translatedStream.findIndex(
+    const firstToolStopIndex = translatedStream.findIndex(
       (event) => event.type === "content_block_stop" && event.index === 0,
     )
-    const deferredTextStartIndex = translatedStream.findIndex(
+    const narrationStartIndex = translatedStream.findIndex(
       (event) =>
         event.type === "content_block_start"
         && event.index === 1
         && event.content_block.type === "text",
     )
+    const narrationDeltaIndex = translatedStream.findIndex(
+      (event) =>
+        event.type === "content_block_delta"
+        && event.index === 1
+        && event.delta.type === "text_delta"
+        && event.delta.text
+          === "Done with the first search; now checking Toronto.",
+    )
+    const narrationStopIndex = translatedStream.findIndex(
+      (event) => event.type === "content_block_stop" && event.index === 1,
+    )
+    const secondToolDeltaIndex = translatedStream.findIndex(
+      (event) =>
+        event.type === "content_block_delta"
+        && event.index === 2
+        && event.delta.type === "input_json_delta"
+        && event.delta.partial_json === '{"location":"Toronto"}',
+    )
 
-    expect(lateToolDeltaIndex).toBeGreaterThan(-1)
-    expect(toolStopIndex).toBeGreaterThan(lateToolDeltaIndex)
-    expect(deferredTextStartIndex).toBeGreaterThan(toolStopIndex)
+    // Narration is delivered in real time between the two tool calls, not
+    // buffered until after the final message_delta.
+    expect(firstToolDeltaIndex).toBeGreaterThan(-1)
+    expect(firstToolStopIndex).toBeGreaterThan(firstToolDeltaIndex)
+    expect(narrationStartIndex).toBeGreaterThan(firstToolStopIndex)
+    expect(narrationDeltaIndex).toBeGreaterThan(narrationStartIndex)
+    expect(narrationStopIndex).toBeGreaterThan(narrationDeltaIndex)
+    expect(secondToolDeltaIndex).toBeGreaterThan(narrationStopIndex)
     expect(translatedStream).toContainEqual({
       type: "content_block_delta",
       index: 1,
       delta: {
         type: "text_delta",
-        text: "I will check that.",
+        text: "Done with the first search; now checking Toronto.",
       },
     })
+  })
+
+  test("should emit each complete tool call as its own block without splitting arguments", () => {
+    // When narration arrives between two complete tool calls, each tool call
+    // must remain a single block with its full arguments; the narration becomes
+    // a distinct text block between them.
+    const openAIStream: Array<ChatCompletionChunk> = [
+      {
+        id: "cmpl-tool-content",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "gpt-4o-2024-05-13",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_weather",
+                  type: "function",
+                  function: { name: "get_weather", arguments: "" },
+                },
+              ],
+            },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-tool-content",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "gpt-4o-2024-05-13",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                { index: 0, function: { arguments: '{"location":"Paris"}' } },
+              ],
+            },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-tool-content",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "gpt-4o-2024-05-13",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              content: "Done with the first search; now checking Toronto.",
+            },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-tool-content",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "gpt-4o-2024-05-13",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 1,
+                  id: "call_weather",
+                  type: "function",
+                  function: { name: "get_weather", arguments: "" },
+                },
+              ],
+            },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-tool-content",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "gpt-4o-2024-05-13",
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                { index: 1, function: { arguments: '{"location":"Toronto"}' } },
+              ],
+            },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-tool-content",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "gpt-4o-2024-05-13",
+        choices: [
+          { index: 0, delta: {}, finish_reason: "tool_calls", logprobs: null },
+        ],
+      },
+    ]
+
+    const streamState: AnthropicStreamState = {
+      messageStartSent: false,
+      messageCompleted: false,
+      contentBlockIndex: 0,
+      contentBlockOpen: false,
+      toolCalls: {},
+      thinkingBlockOpen: false,
+    }
+    const translatedStream = openAIStream.flatMap((chunk) =>
+      translateChunkToAnthropicEvents(chunk, streamState),
+    )
+
+    // Two tool_use starts (one per tool call) plus the narration text block.
+    const toolUseStarts = translatedStream.filter(
+      (event) =>
+        event.type === "content_block_start"
+        && event.content_block.type === "tool_use",
+    )
+    expect(toolUseStarts).toHaveLength(2)
+
+    // First tool call's arguments stay contiguous in a single block.
+    const firstToolDeltas = translatedStream.filter(
+      (event) =>
+        event.type === "content_block_delta"
+        && event.index === 0
+        && event.delta.type === "input_json_delta",
+    )
+    expect(firstToolDeltas).toHaveLength(1)
+    expect(translatedStream).toContainEqual({
+      type: "content_block_delta",
+      index: 0,
+      delta: { type: "input_json_delta", partial_json: '{"location":"Paris"}' },
+    })
+
+    // The narration block sits between the two tool blocks and is closed in
+    // real time.
+    const narrationStopIndex = translatedStream.findIndex(
+      (event) => event.type === "content_block_stop" && event.index === 1,
+    )
+    const secondToolStartIndex = translatedStream.findIndex(
+      (event) =>
+        event.type === "content_block_start"
+        && event.index === 2
+        && event.content_block.type === "tool_use",
+    )
+    expect(narrationStopIndex).toBeGreaterThan(-1)
+    expect(secondToolStartIndex).toBeGreaterThan(narrationStopIndex)
   })
 })
 
@@ -898,5 +1118,254 @@ describe("OpenAI usage-only stream translation", () => {
     expect(
       translatedStream.some((event) => event.type === "message_stop"),
     ).toBe(false)
+  })
+})
+
+describe("OpenAI stream thinking-block translation fixes", () => {
+  test("should close a thinking block without emitting an empty signature_delta", () => {
+    // Bug #3: the empty signature appended on thinking-block cleanup is rejected
+    // by Anthropic clients that validate signatures.
+    const openAIStream: Array<ChatCompletionChunk> = [
+      {
+        id: "cmpl-thinking-close",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "kimi-k3",
+        choices: [
+          {
+            index: 0,
+            delta: { reasoning_text: "initial thought" },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-thinking-close",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "kimi-k3",
+        choices: [
+          {
+            index: 0,
+            delta: { content: "Answer text" },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-thinking-close",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "kimi-k3",
+        choices: [
+          {
+            index: 0,
+            delta: {},
+            finish_reason: "stop",
+            logprobs: null,
+          },
+        ],
+      },
+    ]
+
+    const streamState: AnthropicStreamState = {
+      messageStartSent: false,
+      messageCompleted: false,
+      contentBlockIndex: 0,
+      contentBlockOpen: false,
+      toolCalls: {},
+      thinkingBlockOpen: false,
+    }
+    const translatedStream = openAIStream.flatMap((chunk) =>
+      translateChunkToAnthropicEvents(chunk, streamState),
+    )
+
+    // The thinking block is opened and then closed by the answer text.
+    expect(
+      translatedStream.some(
+        (event) =>
+          event.type === "content_block_start"
+          && event.content_block.type === "thinking",
+      ),
+    ).toBe(true)
+    expect(
+      translatedStream.some(
+        (event) => event.type === "content_block_stop" && event.index === 0,
+      ),
+    ).toBe(true)
+
+    // But it must be closed WITHOUT an (empty) signature_delta.
+    expect(
+      translatedStream.some(
+        (event) =>
+          event.type === "content_block_delta"
+          && event.delta.type === "signature_delta",
+      ),
+    ).toBe(false)
+  })
+
+  test("should emit late reasoning as its own text block instead of folding into open text", () => {
+    // Bug #2: reasoning deltas that arrive after assistant text has started must
+    // not be merged into the answer (thinking must precede text per Anthropic).
+    const openAIStream: Array<ChatCompletionChunk> = [
+      {
+        id: "cmpl-late-reason",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "kimi-k3",
+        choices: [
+          {
+            index: 0,
+            delta: { content: "Hello" },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-late-reason",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "kimi-k3",
+        choices: [
+          {
+            index: 0,
+            delta: { reasoning_text: "thinking now" },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-late-reason",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "kimi-k3",
+        choices: [
+          {
+            index: 0,
+            delta: { content: " world" },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      {
+        id: "cmpl-late-reason",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "kimi-k3",
+        choices: [
+          {
+            index: 0,
+            delta: {},
+            finish_reason: "stop",
+            logprobs: null,
+          },
+        ],
+      },
+    ]
+
+    const streamState: AnthropicStreamState = {
+      messageStartSent: false,
+      messageCompleted: false,
+      contentBlockIndex: 0,
+      contentBlockOpen: false,
+      toolCalls: {},
+      thinkingBlockOpen: false,
+    }
+    const translatedStream = openAIStream.flatMap((chunk) =>
+      translateChunkToAnthropicEvents(chunk, streamState),
+    )
+
+    // No thinking block may be opened after text has streamed.
+    expect(
+      translatedStream.some(
+        (event) =>
+          event.type === "content_block_start"
+          && event.content_block.type === "thinking",
+      ),
+    ).toBe(false)
+
+    // The late reasoning is emitted as its own self-contained text block.
+    expect(
+      translatedStream.some(
+        (event) =>
+          event.type === "content_block_start"
+          && event.index === 1
+          && event.content_block.type === "text",
+      ),
+    ).toBe(true)
+    expect(translatedStream).toContainEqual({
+      type: "content_block_delta",
+      index: 1,
+      delta: { type: "text_delta", text: "thinking now" },
+    })
+
+    // Continuing answer text opens yet another text block (index 2).
+    expect(
+      translatedStream.some(
+        (event) =>
+          event.type === "content_block_start"
+          && event.index === 2
+          && event.content_block.type === "text",
+      ),
+    ).toBe(true)
+  })
+
+  test("should finalize a clean EOF gracefully by closing open blocks and emitting message_stop", () => {
+    // Bug #4 (translator level): a clean upstream close with an open thinking
+    // block should produce a well-formed end-of-turn, not a dangling stream.
+    const openAIStream: Array<ChatCompletionChunk> = [
+      {
+        id: "cmpl-clean-eof",
+        object: "chat.completion.chunk",
+        created: 1677652288,
+        model: "kimi-k3",
+        choices: [
+          {
+            index: 0,
+            delta: { reasoning_text: "partial thought" },
+            finish_reason: null,
+            logprobs: null,
+          },
+        ],
+      },
+      // The stream ends here: no finish_reason and no usage chunk arrive.
+    ]
+
+    const streamState: AnthropicStreamState = {
+      messageStartSent: false,
+      messageCompleted: false,
+      contentBlockIndex: 0,
+      contentBlockOpen: false,
+      toolCalls: {},
+      thinkingBlockOpen: false,
+    }
+    translateChunkToAnthropicEvents(openAIStream[0], streamState)
+
+    // The thinking block is still open and the message is not complete.
+    expect(streamState.thinkingBlockOpen).toBe(true)
+    expect(streamState.messageCompleted).toBe(false)
+
+    const finalized = finalizeAnthropicStreamGracefully(streamState)
+
+    // The open thinking block is closed, then a normal end_turn is emitted.
+    expect(finalized).toContainEqual({
+      type: "content_block_stop",
+      index: 0,
+    })
+    expect(
+      finalized.some(
+        (event) =>
+          event.type === "message_delta"
+          && event.delta.stop_reason === "end_turn",
+      ),
+    ).toBe(true)
+    expect(finalized.at(-1)).toEqual({ type: "message_stop" })
+    expect(streamState.messageCompleted).toBe(true)
+    expect(streamState.thinkingBlockOpen).toBe(false)
   })
 })

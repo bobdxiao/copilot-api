@@ -6,13 +6,19 @@ export interface PooledWebSocketRequest<TPayload> {
   headers: Record<string, string>
   payload: TPayload
   poolKey: string
+  // Optional cancellation for a single pooled request. The Responses and Codex
+  // request paths deliberately leave it unset: a client disconnect now drains
+  // the upstream instead of cancelling it, because aborting here closes the
+  // shared pooled socket and invalidates it for other in-flight requests.
+  // Keep this hook for callers that own the lifecycle end to end (and for a
+  // future bounded drain deadline).
   signal?: AbortSignal
   url: string
 }
 
 export interface PooledWebSocketStreamOptions<TChunk> {
   createChunk: (data: string) => TChunk
-  isTerminalChunk: (chunk: TChunk) => boolean
+  getTerminalDisposition: (chunk: TChunk) => "continue" | "discard" | "reuse"
   maxBufferedBytes: number
   maxBufferedMessages: number
   openErrorMessage: string
@@ -182,10 +188,14 @@ const runPooledWebSocketRequest = async function* <TPayload, TChunk>(
 
     for await (const data of messageStream.iterable) {
       const chunk = options.createChunk(data)
-      const isTerminal = options.isTerminalChunk(chunk)
+      const terminalDisposition = options.getTerminalDisposition(chunk)
+      const isTerminal = terminalDisposition !== "continue"
       if (isTerminal) {
         messageStream.complete()
-        reusable = true
+        reusable = terminalDisposition === "reuse"
+        if (!reusable) {
+          removePooledWebSocketEntry(request.poolKey, entry)
+        }
       }
 
       yield chunk
